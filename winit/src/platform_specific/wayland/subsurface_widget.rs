@@ -500,7 +500,9 @@ impl SubsurfaceState {
             self.unmapped_subsurfaces.push(subsurface);
         }
         let needs_sorting = subsurfaces.len() < view_subsurfaces.len()
-            || !self.new_iced_subsurfaces.is_empty();
+            || !self.new_iced_subsurfaces.is_empty()
+            || view_subsurfaces.iter().zip(subsurfaces.iter())
+                .any(|(requested, current)| requested.z != current.z);
 
         // Create new subsurfaces if there aren't enough.
         while subsurfaces.len() < view_subsurfaces.len() {

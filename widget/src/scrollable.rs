@@ -90,6 +90,7 @@ pub struct Scrollable<
     height: Length,
     direction: Direction,
     auto_scroll: bool,
+    wheel_scroll_speed: f32,
     content: Element<'a, Message, Theme, Renderer>,
     on_scroll: Option<Box<dyn Fn(Viewport) -> Message + 'a>>,
     class: Theme::Class<'a>,
@@ -126,6 +127,7 @@ where
             height: Length::Shrink,
             direction: direction.into(),
             auto_scroll: false,
+            wheel_scroll_speed: 60.0,
             content: content.into(),
             on_scroll: None,
             class: Theme::default(),
@@ -174,6 +176,12 @@ where
     /// Sets the height of the [`Scrollable`].
     pub fn height(mut self, height: impl Into<Length>) -> Self {
         self.height = height.into();
+        self
+    }
+
+    /// Sets pixels moved per mouse-wheel line. Pixel-based touchpad input is unchanged.
+    pub fn wheel_scroll_speed(mut self, speed: f32) -> Self {
+        if speed.is_finite() && speed > 0.0 { self.wheel_scroll_speed = speed; }
         self
     }
 
@@ -1028,8 +1036,7 @@ where
                                 Vector::new(y, x)
                             };
 
-                            // TODO: Configurable speed/friction (?)
-                            -movement * 60.0
+                            -movement * self.wheel_scroll_speed
                         }
                         mouse::ScrollDelta::Pixels { x, y } => {
                             -Vector::new(x, y)
