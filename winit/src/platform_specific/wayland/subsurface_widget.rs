@@ -352,6 +352,144 @@ impl<'a> ProvidesBoundGlobal<WlShm, 1> for ShmGlobal<'a> {
     }
 }
 
+/// Shows buffers on a [`Subsurface`] directly from any thread, without waiting
+/// for the parent window to redraw.
+///
+/// Give the same presenter to [`Subsurface::presenter`]. Once that subsurface
+/// is mapped it is switched to desynchronized mode and [`present`] attaches and
+/// commits each buffer immediately, so the compositor shows it at the next
+/// refresh on its own timing (e.g. video frames). Buffers given to the widget
+/// are then only used until the first `present`.
+///
+/// [`present`]: SubsurfacePresenter::present
+#[derive(Clone, Default)]
+pub struct SubsurfacePresenter(Arc<Mutex<PresenterInner>>);
+
+#[derive(Default)]
+struct PresenterInner {
+    target: Option<PresenterTarget>,
+    presented: bool,
+}
+
+struct PresenterTarget {
+    surface: WlSurface,
+    shm: WlShm,
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    qh: QueueHandle<SctkState>,
+    // `wl_buffer`s created for each source, reused once released.
+    buffers: HashMap<WeakBufferSource, Vec<WlBuffer>>,
+}
+
+impl PresenterTarget {
+    fn wl_buffer(&mut self, buffer: &SubsurfaceBuffer) -> Option<WlBuffer> {
+        // Forget `wl_buffer`s of sources the client dropped (e.g. on resize).
+        self.buffers.retain(|source, wl_buffers| {
+            let alive = source.0.strong_count() > 0;
+            if !alive {
+                wl_buffers.iter().for_each(|b| b.destroy());
+            }
+            alive
+        });
+        let key = WeakBufferSource(Arc::downgrade(&buffer.0.source));
+        let cached = self.buffers.entry(key).or_default();
+        for wl_buffer in cached.iter() {
+            let mut held = BufferData::for_buffer(wl_buffer)?
+                .subsurface_buffer
+                .lock()
+                .unwrap();
+            if held.is_none() {
+                *held = Some(buffer.clone());
+                return Some(wl_buffer.clone());
+            }
+        }
+        let wl_buffer =
+            buffer.create_buffer(&self.shm, self.dmabuf.as_ref(), &self.qh)?;
+        cached.push(wl_buffer.clone());
+        Some(wl_buffer)
+    }
+}
+
+impl Drop for PresenterTarget {
+    fn drop(&mut self) {
+        self.buffers.values().flatten().for_each(|b| b.destroy());
+    }
+}
+
+impl Debug for SubsurfacePresenter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubsurfacePresenter").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for SubsurfacePresenter {
+    fn eq(&self, rhs: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &rhs.0)
+    }
+}
+
+impl SubsurfacePresenter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a mapped subsurface is using this presenter.
+    pub fn is_attached(&self) -> bool {
+        self.0.lock().unwrap().target.is_some()
+    }
+
+    /// Attach `buffer` to the subsurface and commit it now. Returns `false`
+    /// (and does nothing) while no subsurface uses this presenter.
+    pub fn present(&self, buffer: &SubsurfaceBuffer) -> bool {
+        let mut inner = self.0.lock().unwrap();
+        let Some(target) = inner.target.as_mut() else {
+            return false;
+        };
+        let Some(wl_buffer) = target.wl_buffer(buffer) else {
+            return false;
+        };
+        target.surface.attach(Some(&wl_buffer), 0, 0);
+        target.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        target.surface.commit();
+        if let Some(backend) = target.surface.backend().upgrade() {
+            _ = Connection::from_backend(backend).flush();
+        }
+        inner.presented = true;
+        true
+    }
+
+    fn attach_target(
+        &self,
+        instance: &SubsurfaceInstance,
+        state: &SubsurfaceState,
+    ) {
+        let mut inner = self.0.lock().unwrap();
+        if inner
+            .target
+            .as_ref()
+            .is_some_and(|t| t.surface == instance.wl_surface)
+        {
+            return;
+        }
+        instance.wl_subsurface.set_desync();
+        inner.target = Some(PresenterTarget {
+            surface: instance.wl_surface.clone(),
+            shm: state.wl_shm.clone(),
+            dmabuf: state.wp_dmabuf.clone(),
+            qh: state.qh.clone(),
+            buffers: HashMap::new(),
+        });
+        inner.presented = false;
+    }
+
+    fn detach(&self, surface: &WlSurface) {
+        let mut inner = self.0.lock().unwrap();
+        if inner.target.as_ref().is_some_and(|t| &t.surface == surface) {
+            inner.target = None;
+            inner.presented = false;
+        }
+    }
+}
+
 // create wl_buffer from BufferSource (avoid create_immed?)
 // release
 #[derive(Debug, Clone)]
@@ -453,6 +591,7 @@ impl SubsurfaceState {
             wp_viewport,
             wp_alpha_modifier_surface,
             wl_buffer: None,
+            presenter: None,
             bounds: None,
             wp_fractional_scale: None,
             transform: wl_output::Transform::Normal,
@@ -631,6 +770,7 @@ pub(crate) struct SubsurfaceInstance {
     pub(crate) wp_fractional_scale: Option<WpFractionalScaleV1>,
     pub(crate) wp_alpha_modifier_surface: Option<WpAlphaModifierSurfaceV1>,
     pub(crate) wl_buffer: Option<WlBuffer>,
+    pub(crate) presenter: Option<SubsurfacePresenter>,
     pub(crate) bounds: Option<Rectangle<f32>>,
     pub(crate) transform: wl_output::Transform,
     pub(crate) z: i32,
@@ -638,12 +778,82 @@ pub(crate) struct SubsurfaceInstance {
 }
 
 impl SubsurfaceInstance {
+    fn set_presenter(
+        &mut self,
+        presenter: Option<&SubsurfacePresenter>,
+        state: &SubsurfaceState,
+    ) {
+        if self.presenter.as_ref() == presenter {
+            return;
+        }
+        if let Some(old) = self.presenter.take() {
+            old.detach(&self.wl_surface);
+            self.wl_subsurface.set_sync();
+        }
+        if let Some(new) = presenter {
+            new.attach_target(self, state);
+            self.presenter = Some(new.clone());
+        }
+    }
+
+    // Placement/viewport update for a subsurface whose buffers come from a
+    // `SubsurfacePresenter`. Holds the presenter lock so commits from the
+    // presenting thread don't interleave.
+    fn update_presented(&mut self, info: &SubsurfaceInfo) -> bool {
+        let Some(presenter) = self.presenter.clone() else {
+            return false;
+        };
+        let inner = presenter.0.lock().unwrap();
+        if !inner.presented {
+            return false;
+        }
+        let bounds_changed = self.bounds != Some(info.bounds);
+        if bounds_changed {
+            self.wl_subsurface
+                .set_position(info.bounds.x as i32, info.bounds.y as i32);
+            self.wp_viewport.set_destination(
+                info.bounds.width as i32,
+                info.bounds.height as i32,
+            );
+        }
+        let transform_changed = self.transform != info.transform;
+        if transform_changed {
+            self.wl_surface.set_buffer_transform(info.transform);
+        }
+        if let Some(wp_alpha_modifier_surface) = &self.wp_alpha_modifier_surface
+        {
+            let alpha = (info.alpha.clamp(0.0, 1.0) * u32::MAX as f32) as u32;
+            wp_alpha_modifier_surface.set_multiplier(alpha);
+        }
+        if bounds_changed || transform_changed {
+            self.wl_surface.commit();
+        }
+        drop(inner);
+        self.bounds = Some(info.bounds);
+        self.transform = info.transform;
+        self.z = info.z;
+        true
+    }
+
     // TODO correct damage? no damage/commit if unchanged?
     fn attach_and_commit(
         &mut self,
         info: &SubsurfaceInfo,
         state: &mut SubsurfaceState,
     ) {
+        self.set_presenter(info.presenter.as_ref(), state);
+        if self.update_presented(info) {
+            return;
+        }
+        // Until the presenter shows its first buffer, the widget's buffer is
+        // used. Lock so it can't race with a concurrent `present`.
+        let presenter = self.presenter.clone();
+        let guard = presenter.as_ref().map(|p| p.0.lock().unwrap());
+        if guard.as_ref().is_some_and(|g| g.presented) {
+            // `present` won the race; placement is applied on the next update.
+            return;
+        }
+
         let buffer_changed;
 
         let old_buffer = self.wl_buffer.take();
@@ -714,6 +924,9 @@ impl SubsurfaceInstance {
     }
 
     pub fn unmap(&self) {
+        if let Some(presenter) = &self.presenter {
+            presenter.detach(&self.wl_surface);
+        }
         self.wl_surface.attach(None, 0, 0);
         self.wl_surface.commit();
     }
@@ -721,6 +934,9 @@ impl SubsurfaceInstance {
 
 impl Drop for SubsurfaceInstance {
     fn drop(&mut self) {
+        if let Some(presenter) = &self.presenter {
+            presenter.detach(&self.wl_surface);
+        }
         self.wp_viewport.destroy();
         self.wl_subsurface.destroy();
         self.wl_surface.destroy();
@@ -737,6 +953,7 @@ pub(crate) struct SubsurfaceInfo {
     pub alpha: f32,
     pub transform: wl_output::Transform,
     pub z: i32,
+    pub presenter: Option<SubsurfacePresenter>,
 }
 
 thread_local! {
@@ -793,6 +1010,7 @@ pub struct Subsurface {
     alpha: f32,
     transform: wl_output::Transform,
     pub z: i32,
+    presenter: Option<SubsurfacePresenter>,
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for Subsurface
@@ -859,6 +1077,7 @@ where
                 alpha: self.alpha,
                 transform: self.transform,
                 z: self.z,
+                presenter: self.presenter.clone(),
             })
         });
     }
@@ -875,7 +1094,15 @@ impl Subsurface {
             alpha: 1.,
             transform: wl_output::Transform::Normal,
             z: 0,
+            presenter: None,
         }
+    }
+
+    /// Let `presenter` show new buffers on this subsurface directly, see
+    /// [`SubsurfacePresenter`].
+    pub fn presenter(mut self, presenter: SubsurfacePresenter) -> Self {
+        self.presenter = Some(presenter);
+        self
     }
 
     pub fn width(mut self, width: Length) -> Self {

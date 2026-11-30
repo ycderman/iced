@@ -2170,6 +2170,7 @@ impl SctkState {
             wp_fractional_scale,
 
             wl_buffer: None,
+            presenter: None,
             bounds: Some(bounds),
             transform:
                 cctk::wayland_client::protocol::wl_output::Transform::Normal,
