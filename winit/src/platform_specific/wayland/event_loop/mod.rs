@@ -468,6 +468,11 @@ impl SctkEventLoop {
                     .registry_state
                     .bind_one(&state.state.queue_handle, 1..=1, ())
                     .ok();
+                let wp_presentation = state
+                    .state
+                    .registry_state
+                    .bind_one(&state.state.queue_handle, 1..=2, GlobalData)
+                    .ok();
 
                 if let (Ok(wl_subcompositor), Ok(wp_viewporter)) =
                     (wl_subcompositor, wp_viewporter)
@@ -479,6 +484,7 @@ impl SctkEventLoop {
                         wl_shm,
                         wp_dmabuf,
                         wp_alpha_modifier,
+                        wp_presentation,
                         qh: state.state.queue_handle.clone(),
                         buffers: HashMap::new(),
                         unmapped_subsurfaces: Vec::new(),

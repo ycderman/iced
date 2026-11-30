@@ -16,7 +16,10 @@ use std::{
     os::unix::io::{AsFd, OwnedFd},
     pin::Pin,
     ptr,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU32, Ordering},
+    },
     task,
 };
 
@@ -26,7 +29,7 @@ use cctk::sctk::{
     error::GlobalError,
     globals::{GlobalData, ProvidesBoundGlobal},
     reexports::client::{
-        Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+        Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
         protocol::{
             wl_buffer::{self, WlBuffer},
             wl_compositor::WlCompositor,
@@ -50,6 +53,10 @@ use wayland_protocols::wp::{
     linux_dmabuf::zv1::client::{
         zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
         zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
+    },
+    presentation_time::client::{
+        wp_presentation::{self, WpPresentation},
+        wp_presentation_feedback::{self, WpPresentationFeedback},
     },
     viewporter::client::{
         wp_viewport::WpViewport, wp_viewporter::WpViewporter,
@@ -325,6 +332,82 @@ impl Dispatch<WlBuffer, BufferData> for SctkState {
     }
 }
 
+// Clock of `wp_presentation` timestamps (`clockid_t`); CLOCK_MONOTONIC until told.
+static PRESENTATION_CLOCK: AtomicU32 = AtomicU32::new(1);
+
+impl Dispatch<WpPresentation, GlobalData> for SctkState {
+    fn event(
+        _: &mut SctkState,
+        _: &WpPresentation,
+        event: wp_presentation::Event,
+        _: &GlobalData,
+        _: &Connection,
+        _: &QueueHandle<SctkState>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            PRESENTATION_CLOCK.store(clk_id, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What the compositor reported about frames shown by a [`SubsurfacePresenter`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentationTiming {
+    /// When the last presented frame turned visible, in ns of `clock_id`.
+    pub time_ns: u64,
+    /// Output refresh duration in ns, 0 if unknown (e.g. variable refresh).
+    pub refresh_ns: u32,
+    /// Output vblank counter of that presentation, 0 if unknown.
+    pub seq: u64,
+    /// `wp_presentation_feedback.kind` flags of that presentation.
+    pub flags: u32,
+    /// `clockid_t` of `time_ns`.
+    pub clock_id: u32,
+    /// Frames reported as presented and as discarded since attaching.
+    pub presented: u64,
+    pub discarded: u64,
+}
+
+#[doc(hidden)]
+pub struct FeedbackData(Arc<Mutex<PresentationTiming>>);
+
+impl Dispatch<WpPresentationFeedback, FeedbackData> for SctkState {
+    fn event(
+        _: &mut SctkState,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        data: &FeedbackData,
+        _: &Connection,
+        _: &QueueHandle<SctkState>,
+    ) {
+        let mut t = data.0.lock().unwrap();
+        match event {
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+            } => {
+                let sec = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                t.time_ns = sec * 1_000_000_000 + u64::from(tv_nsec);
+                t.refresh_ns = refresh;
+                t.seq = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
+                t.flags = match flags {
+                    WEnum::Value(k) => k.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                t.clock_id = PRESENTATION_CLOCK.load(Ordering::Relaxed);
+                t.presented += 1;
+            }
+            wp_presentation_feedback::Event::Discarded => t.discarded += 1,
+            _ => {}
+        }
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub(crate) struct WeakBufferSource(Weak<BufferSource>);
@@ -369,12 +452,14 @@ pub struct SubsurfacePresenter(Arc<Mutex<PresenterInner>>);
 struct PresenterInner {
     target: Option<PresenterTarget>,
     presented: bool,
+    timing: Arc<Mutex<PresentationTiming>>,
 }
 
 struct PresenterTarget {
     surface: WlSurface,
     shm: WlShm,
     dmabuf: Option<ZwpLinuxDmabufV1>,
+    presentation: Option<WpPresentation>,
     qh: QueueHandle<SctkState>,
     // `wl_buffer`s created for each source, reused once released.
     buffers: HashMap<WeakBufferSource, Vec<WlBuffer>>,
@@ -437,10 +522,20 @@ impl SubsurfacePresenter {
         self.0.lock().unwrap().target.is_some()
     }
 
+    /// Latest presentation feedback of buffers shown with [`present`]; all
+    /// zero while the compositor has not reported any (or lacks
+    /// `wp_presentation`).
+    ///
+    /// [`present`]: SubsurfacePresenter::present
+    pub fn timing(&self) -> PresentationTiming {
+        *self.0.lock().unwrap().timing.lock().unwrap()
+    }
+
     /// Attach `buffer` to the subsurface and commit it now. Returns `false`
     /// (and does nothing) while no subsurface uses this presenter.
     pub fn present(&self, buffer: &SubsurfaceBuffer) -> bool {
         let mut inner = self.0.lock().unwrap();
+        let timing = inner.timing.clone();
         let Some(target) = inner.target.as_mut() else {
             return false;
         };
@@ -449,6 +544,13 @@ impl SubsurfacePresenter {
         };
         target.surface.attach(Some(&wl_buffer), 0, 0);
         target.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        if let Some(presentation) = &target.presentation {
+            _ = presentation.feedback(
+                &target.surface,
+                &target.qh,
+                FeedbackData(timing),
+            );
+        }
         target.surface.commit();
         if let Some(backend) = target.surface.backend().upgrade() {
             _ = Connection::from_backend(backend).flush();
@@ -475,10 +577,12 @@ impl SubsurfacePresenter {
             surface: instance.wl_surface.clone(),
             shm: state.wl_shm.clone(),
             dmabuf: state.wp_dmabuf.clone(),
+            presentation: state.wp_presentation.clone(),
             qh: state.qh.clone(),
             buffers: HashMap::new(),
         });
         inner.presented = false;
+        *inner.timing.lock().unwrap() = PresentationTiming::default();
     }
 
     fn detach(&self, surface: &WlSurface) {
@@ -501,6 +605,7 @@ pub struct SubsurfaceState {
     pub wl_shm: WlShm,
     pub wp_dmabuf: Option<ZwpLinuxDmabufV1>,
     pub wp_alpha_modifier: Option<WpAlphaModifierV1>,
+    pub wp_presentation: Option<WpPresentation>,
     pub qh: QueueHandle<SctkState>,
     pub(crate) buffers: HashMap<WeakBufferSource, Vec<WlBuffer>>,
     pub(crate) unmapped_subsurfaces: Vec<SubsurfaceInstance>,
